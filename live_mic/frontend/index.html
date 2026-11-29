@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<style>
+  /* Colours are overwritten from Streamlit's theme on first render, so the
+     component matches config.toml instead of being a grey box in a themed app. */
+  :root{
+    --bg:#1F2740; --fg:#E9EDF8; --dim:#9AA6C4;
+    --primary:#FF7A5C; --accent:#4ECDC4; --line:#2C3450;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{font-family:Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;
+       background:transparent;color:var(--fg)}
+  .wrap{background:var(--bg);border:1px solid var(--line);border-radius:.7rem;padding:1rem}
+  .row{display:flex;align-items:center;gap:.9rem}
+  button{font:inherit;font-weight:600;font-size:.9rem;border:none;cursor:pointer;
+         border-radius:2rem;padding:.65rem 1.4rem;color:#0E1220;background:var(--primary);
+         transition:filter .15s,transform .1s}
+  button:hover{filter:brightness(1.08)}
+  button:active{transform:translateY(1px)}
+  button.stop{background:var(--accent)}
+  button:disabled{opacity:.5;cursor:not-allowed}
+  .status{font-size:.9rem;color:var(--dim);display:flex;align-items:center;gap:.5rem}
+  .dot{width:10px;height:10px;border-radius:50%;background:var(--dim);flex:none}
+  .dot.live{background:var(--accent);animation:pulse 1.4s ease-in-out infinite}
+  .dot.hot{background:var(--primary);animation:pulse .7s ease-in-out infinite}
+  .dot.muted{background:var(--dim);opacity:.5}
+  @keyframes pulse{0%,100%{opacity:.35;transform:scale(.85)}50%{opacity:1;transform:scale(1.15)}}
+  /* Level meter: without it there is no way to tell "it cannot hear me" from
+     "it heard me and is thinking". */
+  .meter{flex:1;height:6px;background:var(--line);border-radius:3px;overflow:hidden;min-width:60px}
+  .meter i{display:block;height:100%;width:0;background:var(--accent);transition:width .08s linear}
+  .meter i.hot{background:var(--primary)}
+  .err{margin-top:.7rem;font-size:.85rem;color:#FF9B9B;line-height:1.5}
+  .hint{margin-top:.6rem;font-size:.78rem;color:var(--dim)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="row">
+    <button id="btn">Start call</button>
+    <span class="status"><span class="dot" id="dot"></span><span id="label">Mic is off</span></span>
+    <span class="meter"><i id="meter"></i></span>
+  </div>
+  <div class="err" id="err" hidden></div>
+  <div class="hint" id="hint">Use earphones — an open mic next to a speaker makes an echo.</div>
+</div>
+
+<script src="./vad.js"></script>
+<script>
+"use strict";
+/* ── Streamlit component protocol ──
+ * Hand-rolled rather than pulling in streamlit-component-lib, so this
+ * component needs no Node build step and ships as plain files in the repo.
+ * The three message names and apiVersion:1 are what Streamlit's frontend
+ * listens for.
+ */
+function send(type, data) {
+  window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type: type }, data), "*");
+}
+function setHeight() {
+  send("streamlit:setFrameHeight", { height: document.body.scrollHeight });
+}
+function sendValue(value) {
+  send("streamlit:setComponentValue", { value: value, dataType: "json" });
+}
+
+var btn = document.getElementById("btn");
+var dot = document.getElementById("dot");
+var label = document.getElementById("label");
+var meter = document.getElementById("meter");
+var errEl = document.getElementById("err");
+
+var det = null, stream = null, ctx = null, analyser = null, buf = null;
+var recorder = null, chunks = [], raf = null, lastT = 0;
+var running = false, armed = true, mutedUntil = 0, idleMs = 0;
+var seenTurnToken = -1, cfg = {};
+
+function show(state, text) {
+  dot.className = "dot" + (state ? " " + state : "");
+  label.textContent = text;
+}
+function fail(msg) {
+  errEl.hidden = false;
+  errEl.textContent = msg;
+  setHeight();
+}
+
+/* ── mic ── */
+async function start() {
+  errEl.hidden = true;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+  } catch (e) {
+    // The iframe DOES get microphone permission (Streamlit grants it), so a
+    // failure here is the user declining, no device, or an insecure origin.
+    fail("Could not open the microphone (" + (e && e.name ? e.name : "error") +
+         "). Allow mic access for this page, or use Push to talk.");
+    return;
+  }
+  ctx = new (window.AudioContext || window.webkitAudioContext)();
+  var src = ctx.createMediaStreamSource(stream);
+  analyser = ctx.createAnalyser();
+  analyser.fftSize = 1024;
+  src.connect(analyser);
+  buf = new Uint8Array(analyser.fftSize);
+
+  det = new TurnDetector(cfg);
+  running = true;
+  armed = true;
+  idleMs = 0;
+  btn.textContent = "End call";
+  btn.className = "stop";
+  startRecorder();
+  lastT = performance.now();
+  raf = requestAnimationFrame(tick);
+}
+
+function startRecorder() {
+  chunks = [];
+  try {
+    recorder = new MediaRecorder(stream);
+  } catch (e) {
+    fail("This browser cannot record audio here. Use Push to talk.");
+    return;
+  }
+  recorder.ondataavailable = function (e) { if (e.data && e.data.size) chunks.push(e.data); };
+  recorder.start();
+}
+
+/* Close off the current recording and hand it to Python. */
+function flush(sendIt) {
+  if (!recorder || recorder.state === "inactive") return;
+  var wanted = sendIt;
+  recorder.onstop = function () {
+    var blob = new Blob(chunks, { type: recorder.mimeType || "audio/webm" });
+    chunks = [];
+    if (wanted && blob.size > 0) {
+      var fr = new FileReader();
+      fr.onloadend = function () {
+        sendValue({
+          audio: String(fr.result).split(",")[1],   // strip the data: prefix
+          mime: blob.type,
+          id: Date.now() + "-" + Math.random().toString(36).slice(2, 8),
+        });
+      };
+      fr.readAsDataURL(blob);
+    }
+    if (running) startRecorder();
+  };
+  recorder.stop();
+}
+
+function stop() {
+  running = false;
+  if (raf) cancelAnimationFrame(raf);
+  if (recorder && recorder.state !== "inactive") { recorder.onstop = null; recorder.stop(); }
+  if (stream) stream.getTracks().forEach(function (t) { t.stop(); });
+  if (ctx) ctx.close();
+  stream = ctx = analyser = recorder = null;
+  btn.textContent = "Start call";
+  btn.className = "";
+  meter.style.width = "0%";
+  show("", "Mic is off");
+}
+
+/* ── the loop ── */
+function tick(now) {
+  if (!running) return;
+  var ms = Math.min(250, now - lastT);     // clamp: a backgrounded tab jumps
+  lastT = now;
+
+  analyser.getByteTimeDomainData(buf);
+  var level = TurnDetector.rmsFromBytes(buf);
+  meter.style.width = Math.min(100, level * 450) + "%";
+
+  if (now < mutedUntil) {
+    // The coach is talking. Drop this audio rather than buffer it, or the
+    // app transcribes its own voice and answers itself forever.
+    meter.className = "";
+    show("muted", "Coach is speaking…");
+    det.reset(false);
+    raf = requestAnimationFrame(tick);
+    return;
+  }
+  if (!armed) {
+    show("muted", "Thinking…");
+    raf = requestAnimationFrame(tick);
+    return;
+  }
+
+  var state = det.feed(level, ms);
+  meter.className = state === "speaking" ? "hot" : "";
+
+  if (state === "calibrating") {
+    show("live", "Listening to the room…");
+  } else if (state === "speaking") {
+    show("hot", "Hearing you…");
+    idleMs = 0;
+  } else if (state === "idle") {
+    show("live", "Ready — just talk");
+    // Nothing said for a while: restart the recorder so the next clip does
+    // not open with a minute of silence in front of it.
+    idleMs += ms;
+    if (idleMs > 8000) { idleMs = 0; flush(false); }
+  } else if (state === "end") {
+    armed = false;                 // one turn at a time
+    idleMs = 0;
+    show("muted", "Thinking…");
+    flush(true);
+  }
+  raf = requestAnimationFrame(tick);
+}
+
+btn.onclick = function () { running ? stop() : start(); };
+
+/* ── renders from Python ── */
+window.addEventListener("message", function (ev) {
+  if (!ev.data || ev.data.type !== "streamlit:render") return;
+  var args = ev.data.args || {};
+
+  cfg = {
+    silenceMs: args.silence_ms, minSpeechMs: args.min_speech_ms,
+    maxMs: args.max_ms, calibrateMs: args.calibrate_ms,
+    gateMultiple: args.gate_multiple, minFloor: args.min_floor,
+  };
+  if (det) { det.silenceMs = cfg.silenceMs; det.minSpeechMs = cfg.minSpeechMs; }
+
+  var theme = ev.data.theme;
+  if (theme) {
+    var r = document.documentElement.style;
+    if (theme.secondaryBackgroundColor) r.setProperty("--bg", theme.secondaryBackgroundColor);
+    if (theme.textColor) r.setProperty("--fg", theme.textColor);
+    if (theme.primaryColor) r.setProperty("--primary", theme.primaryColor);
+  }
+
+  // Python bumps turn_token once it has finished answering. That is the
+  // signal to listen again — it keeps one turn in flight at a time, so a
+  // sentence spoken while the coach is thinking cannot be lost halfway.
+  if (typeof args.turn_token === "number" && args.turn_token !== seenTurnToken) {
+    seenTurnToken = args.turn_token;
+    var muteFor = (args.mute_seconds || 0) * 1000;
+    mutedUntil = performance.now() + muteFor;
+    armed = true;
+    if (det) det.reset(false);
+  }
+  setHeight();
+});
+
+send("streamlit:componentReady", { apiVersion: 1 });
+setHeight();
+</script>
+</body>
+</html>

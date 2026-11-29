@@ -65,24 +65,23 @@ HISTORY_SCHEMA = "voxcoach_history_v1"   # carried into exports so a restore can
 st.set_page_config(page_title="VoxCoach", page_icon="🎙️", layout="wide")
 
 
+def _secret(name, default=""):
+    """st.secrets first (how Community Cloud supplies values), then the
+    environment, so `NAME=... streamlit run app.py` works locally."""
+    try:
+        v = st.secrets.get(name, "")
+    except Exception:
+        v = ""                      # no secrets.toml at all — local run
+    return v or os.environ.get(name, default)
+
+
 @st.cache_resource
 def get_client():
     """One Groq client for the whole server process.
 
-    st.secrets first (how Streamlit Community Cloud supplies it), then the
-    environment so `GROQ_API_KEY=... streamlit run app.py` works locally.
-    cache_resource keeps this from rebuilding on every rerun.
-    """
-    key = ""
-    try:
-        key = st.secrets.get("GROQ_API_KEY", "")
-    except Exception:
-        # No secrets.toml at all — local run. Fall through to the env var.
-        pass
-    key = key or os.environ.get("GROQ_API_KEY", "")
-    if not key:
-        return None
-    return Groq(api_key=key)
+    cache_resource keeps this from rebuilding on every rerun."""
+    key = _secret("GROQ_API_KEY")
+    return Groq(api_key=key) if key else None
 
 
 # ---------------------------------------------------------------- languages
@@ -226,6 +225,48 @@ def speak(text, tts_code):
     except Exception as e:
         print("TTS error:", e)   # unsupported language -> stay silent, text still shows
         return None
+
+
+# ---------------------------------------------------------------- live call mode
+#
+# Push-to-talk means a tap per sentence, which is unusable on a phone while
+# actually practising speaking. Live mode keeps the mic open and works out
+# where each turn ends from the audio itself.
+#
+# Turn detection runs in the BROWSER — see live_mic/frontend/vad.js.
+#
+# It was written here in Python first, for a version that streamed audio to
+# the server. That needed a relay to work on Streamlit Cloud, and every relay
+# provider wants a payment card on file. Deciding where a turn ends in the
+# browser removes the streaming entirely: only finished sentences cross the
+# network, and the three heaviest dependencies went with it.
+#
+# The Python copy was deleted rather than kept "just in case". Two
+# implementations of one state machine drift, and the one that is not running
+# is the one that silently rots. live_mic/__init__.py holds the timings and
+# passes them to the browser, so they are still tuned in one place.
+#
+# WHAT IS AND IS NOT TESTED
+# The state machine has tests that run the real vad.js under Node, and the
+# component wiring has tests of its own. Capturing audio needs a browser and
+# a microphone — that part is verified by using it.
+
+
+def estimate_speech_seconds(text):
+    """Roughly how long the coach's reply will take to say aloud.
+
+    THE PROBLEM THIS SOLVES: in live mode the microphone is open while the
+    reply is playing, so without a gate the app hears its own voice,
+    transcribes it, and answers itself in a loop. The mic is muted for this
+    long after a reply starts.
+
+    gTTS lands around 13-14 characters per second. The estimate is
+    deliberately generous — muting slightly too long costs the user a beat,
+    muting too little costs a feedback loop."""
+    chars = len((text or "").strip())
+    if not chars:
+        return 0.0
+    return min(60.0, max(1.5, chars / 13.0) + 0.7)
 
 
 def _audio_fingerprint(data):
@@ -686,6 +727,8 @@ DEFAULTS = {
     "reply_audio": None,    # bytes of the coach's latest reply
     "last_audio_id": "",    # fingerprint of the last processed recording
     "vision_text": "",      # slides transcribed by the vision model, if any
+    "turn_token": 0,        # bumped after each live turn; tells the mic to listen again
+    "last_turn_id": "",     # id of the last live utterance processed
     "section": "Call",
     "notice": None,         # (kind, message) shown once after a rerun
 }
@@ -716,6 +759,33 @@ def run_turn(user_text, cfg):
     st.session_state.msgs.append({"role": "assistant", "content": reply})
     st.session_state.reply_audio = speak(reply, CODE.get(cfg["target"], "en"))
     return True
+
+
+# ---------------------------------------------------------------- live call transport
+def live_turn(audio_b64, mime, cfg):
+    """One complete spoken turn: decode, transcribe, answer, speak.
+
+    The clip arrives already trimmed to a single utterance by the browser —
+    see live_mic/ for why the detection happens there rather than here."""
+    try:
+        raw = base64.b64decode(audio_b64)
+    except Exception:
+        return False
+    if len(raw) < 2000:                 # a fraction of a second: not a sentence
+        return False
+
+    # Whisper takes the container the browser produced; webm/opus is fine, so
+    # there is nothing to transcode and no ffmpeg to install.
+    ext = "webm"
+    if "ogg" in (mime or ""):
+        ext = "ogg"
+    elif "mp4" in (mime or "") or "aac" in (mime or ""):
+        ext = "mp4"
+
+    said = transcribe(raw, f"turn.{ext}", CODE.get(cfg["target"], "en"))
+    if not said:
+        return False
+    return run_turn(said, cfg)
 
 
 # ---------------------------------------------------------------- sidebar: setup
@@ -828,10 +898,62 @@ if st.session_state.notice:
 # ---- Call ----
 if section == "Call":
     st.markdown("#### 📞 Call")
-    st.caption("Tap the mic, speak, then stop. The coach replies out loud. "
-               "You can also type instead.")
 
-    audio = st.audio_input("Record your turn")
+    # Live mode keeps the mic open; push-to-talk is kept as the fallback,
+    # because a browser can refuse the microphone for reasons the app cannot
+    # fix — permission denied, no MediaRecorder, a locked-down work device —
+    # and an app with no working input at that point is useless.
+    input_mode = st.segmented_control(
+        "Input", ["🔴 Live call", "🎙️ Push to talk"],
+        default="🔴 Live call", label_visibility="collapsed",
+    ) or "🎙️ Push to talk"
+
+    # True only once the live fragment is actually on screen. The transcript
+    # and the audio player are rendered inside it, so the copies further down
+    # must be suppressed — see the note there.
+    live_on = False
+
+    if input_mode.endswith("Live call"):
+        st.caption("Just talk. The coach answers when you stop — no tapping between "
+                   "sentences. Use earphones: an open mic plus a speaker makes echo.")
+
+        try:
+            from live_mic import live_mic
+        except ImportError:
+            live_mic = None
+            st.error("Live mode needs the `live_mic/` folder next to app.py. "
+                     "Use Push to talk until it is pushed.")
+
+        if live_mic is not None:
+            # Mute for the length of the reply that was just produced, so the
+            # open mic does not pick up the coach's own voice.
+            mute_for = 0.0
+            if st.session_state.msgs and st.session_state.msgs[-1]["role"] == "assistant":
+                mute_for = estimate_speech_seconds(st.session_state.msgs[-1]["content"])
+
+            turn = live_mic(turn_token=st.session_state.turn_token,
+                            mute_seconds=mute_for)
+
+            # Streamlit replays the last component value on every rerun, so a
+            # turn is only new when its id changes. Without this one sentence
+            # is transcribed and answered again on each run — billed each time.
+            if (turn and turn.get("id")
+                    and turn["id"] != st.session_state.last_turn_id):
+                st.session_state.last_turn_id = turn["id"]
+                with st.spinner("Thinking…"):
+                    live_turn(turn.get("audio", ""), turn.get("mime", ""), CFG)
+                # Bump the token last: it is what tells the browser to listen
+                # again, so it must happen after the reply exists.
+                st.session_state.turn_token += 1
+                st.rerun()
+
+            live_on = True
+
+    audio = None
+    if input_mode.endswith("Push to talk"):
+        st.caption("Tap the mic, speak, then stop. The coach replies out loud. "
+                   "You can also type instead.")
+        audio = st.audio_input("Record your turn")
 
     # The rerun guard. Same recording on a rerun -> same fingerprint -> skip.
     if audio is not None:
@@ -859,13 +981,16 @@ if section == "Call":
         st.rerun()
 
     # One audio element, always the latest reply. Rendering a player per turn
-    # would give several autoplay elements on the page at once, which collide.
-    if st.session_state.reply_audio:
-        st.audio(st.session_state.reply_audio, format="audio/mp3", autoplay=True)
+    # would give several autoplay elements on the page at once, which collide —
+    # and that is exactly why these are skipped in live mode: the fragment
+    # already renders both, and a second autoplaying player would fight it.
+    if not live_on:
+        if st.session_state.reply_audio:
+            st.audio(st.session_state.reply_audio, format="audio/mp3", autoplay=True)
 
-    for m in st.session_state.msgs:
-        with st.chat_message("user" if m["role"] == "user" else "assistant"):
-            st.write(m["content"])
+        for m in st.session_state.msgs:
+            with st.chat_message("user" if m["role"] == "user" else "assistant"):
+                st.write(m["content"])
 
     c1, c2 = st.columns(2)
     if c1.button("End & Save conversation", type="primary",

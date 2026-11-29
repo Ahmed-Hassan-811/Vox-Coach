@@ -1,0 +1,79 @@
+# VoxCoach — theme
+#
+# The grey-and-red look is just Streamlit's default theme; nothing about
+# Streamlit forces it. Modern versions expose a full design-token system —
+# colours, fonts, radii, and a SEPARATE set for the sidebar — so none of
+# this needs CSS injection, which breaks on every Streamlit upgrade.
+#
+# TO RESKIN THE WHOLE APP: change the six values in "the palette" below.
+# Everything else is derived from them by hand, so the app stays coherent.
+#
+#   ink      #0E1220   deepest surface — the sidebar
+#   slate    #161B2E   app background
+#   raised   #1F2740   cards, inputs, widgets
+#   line     #2C3450   borders and separators
+#   coral    #FF7A5C   primary action — speak, send, end
+#   mint     #4ECDC4   secondary accent — success, "listening"
+#   paper    #E9EDF8   body text
+
+[theme]
+base = "dark"
+
+# ── the palette ──
+primaryColor            = "#FF7A5C"   # coral: the record/send/primary action
+backgroundColor         = "#161B2E"   # main canvas
+secondaryBackgroundColor = "#1F2740"  # widgets, chat bubbles, expanders
+textColor               = "#E9EDF8"
+borderColor             = "#2C3450"
+linkColor               = "#4ECDC4"   # mint, so links are not the same as actions
+
+# ── shape ──
+# Streamlit's default corners are tight and make everything read as a form.
+# Rounder inputs and pill buttons change the feel more than colour does.
+baseRadius   = "0.7rem"
+buttonRadius = "2rem"
+showWidgetBorder = true
+showSidebarBorder = false
+
+# ── type ──
+# Font stacks only — no webfont URLs, so nothing can fail to load and leave
+# the app in a fallback. To use a real custom font (a Stitch choice, say),
+# add [[theme.fontFaces]] entries pointing at .woff2 files and then name the
+# family here.
+font        = "Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif"
+headingFont = "'Space Grotesk', Inter, -apple-system, 'Segoe UI', sans-serif"
+codeFont    = "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace"
+baseFontSize = 15
+headingFontWeights = [700, 650, 600, 600, 600, 600]
+
+# ── semantic colours ──
+# Used by st.success / st.warning / st.error. The defaults are the loud
+# traffic-light set; these are tuned to sit inside the palette instead of
+# fighting it.
+greenColor  = "#4ECDC4"
+greenTextColor = "#7FE6DF"
+greenBackgroundColor = "#13302F"
+redColor    = "#FF6B6B"
+redTextColor = "#FF9B9B"
+redBackgroundColor = "#36191E"
+yellowColor = "#F5B14C"
+yellowTextColor = "#FFD089"
+yellowBackgroundColor = "#352616"
+violetColor = "#9B8CFF"
+blueColor   = "#5AA9FF"
+
+# ── the sidebar, themed separately ──
+# This is the part that makes an app stop looking like a Streamlit app: the
+# sidebar reads as a control panel rather than the same grey slab as the
+# content. Darker surface, mint accents, flatter corners.
+[theme.sidebar]
+backgroundColor          = "#0E1220"
+secondaryBackgroundColor = "#19203A"
+textColor                = "#C7D0E8"
+primaryColor             = "#4ECDC4"
+borderColor              = "#232B45"
+baseRadius               = "0.55rem"
+buttonRadius             = "2rem"
+headingFont              = "'Space Grotesk', Inter, sans-serif"
+linkColor                = "#FF7A5C"
+showWidgetBorder         = true

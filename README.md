@@ -29,6 +29,72 @@ what makes them testable.
 
 ---
 
+## Live call mode
+
+Push-to-talk needs a tap per sentence, which does not work on a phone while you are
+actually practising. **Live call** keeps the mic open and works out where each turn
+ends from the audio itself. Push-to-talk stays as the fallback, because a browser can
+refuse the microphone for reasons the app cannot fix.
+
+**No setup, no account, no dependency.** The obvious route here is `streamlit-webrtc`,
+which streams microphone audio to the server — and on Streamlit Cloud that only connects
+through a TURN relay, which every provider gates behind a payment card. Nothing about
+the feature needs server-side streaming: the server only needs a finished sentence. So
+voice-activity detection runs in the browser (`live_mic/`) and one clip is posted per
+turn. That removes WebRTC, STUN, TURN, the card, and aiortc, PyAV and numpy with them.
+
+This works because Streamlit puts `microphone` in the `allow` attribute of the iframe it
+renders components into. Without that, `getUserMedia` in a cross-origin iframe fails with
+`NotAllowedError` and no prompt is ever shown.
+
+**Files.** `live_mic/__init__.py` declares the component and owns the turn timings;
+`live_mic/frontend/index.html` is the UI and the mic plumbing; `live_mic/frontend/vad.js`
+is the detector. Plain HTML and JS — no Node build step, so what is in the repo is what
+runs.
+
+**How a turn is detected.** Energy-based rather than a neural VAD: nothing to download,
+microseconds per frame, and a failure mode anyone can reason about. It **learns the
+room's noise floor** from the first 400 ms instead of using a fixed threshold — a quiet
+room and a ceiling fan differ by more than any constant can span — then gates speech at
+a multiple of it. A turn ends after 900 ms of quiet, under 350 ms of speech is discarded
+as a cough, and 25 s is a hard cut so a monologue still gets answered. All six timings
+live in `DEFAULTS` in Python and are passed to the browser on every render, so they are
+tuned in one place rather than in two languages.
+
+**Three guards, each for a bug that would otherwise be invisible:**
+
+1. *Replayed values.* Streamlit hands back the last component value on every rerun, so
+   each utterance carries a unique `id` and is skipped if already seen. Without it one
+   sentence is transcribed and answered repeatedly — billed each time.
+2. *Hearing itself.* The mic is open while the reply plays, so after each turn it is
+   muted for an estimate of the audio's length and incoming audio is dropped rather than
+   buffered. Otherwise the app transcribes its own voice and answers itself forever.
+3. *Overlapping turns.* The browser disarms after sending and listens again only when
+   Python increments `turn_token`, which it does after the reply exists. One turn is in
+   flight at a time.
+
+**What is and is not tested.** The detector has 25 tests running the real `vad.js` under
+Node — mid-sentence pause, cough, monologue, noisy room, calibration — and the wiring
+has 43 more. Capturing audio needs a browser and a microphone; that part is verified by
+using it.
+
+---
+
+## Theme
+
+`.streamlit/config.toml`. The grey-and-red default is only a default — modern Streamlit
+exposes a full design-token system, including a **separate palette for the sidebar**,
+which is what stops an app reading as a stock Streamlit app. Colours, fonts, radii and
+the success/warning/error set are all tokens, so none of this needs CSS injection, which
+breaks on every upgrade. To reskin, change the six values under "the palette".
+
+To use a specific font (from a Stitch design, say), add `[[theme.fontFaces]]` entries
+pointing at `.woff2` files and name the family in `theme.font`. Note that Streamlit
+renders its own widget DOM: a design tool's **palette and type** port over cleanly, its
+**layout and components** do not.
+
+---
+
 ## Deploy
 
 1. Push this folder to a **public** GitHub repo. Streamlit Community Cloud's free tier

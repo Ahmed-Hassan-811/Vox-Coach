@@ -20,3 +20,11 @@ rank-bm25
 # path imports it directly to downscale images before sending them to the
 # vision model. Listed explicitly so that dependency is not accidental.
 Pillow
+
+# Live call mode needs NO extra dependency.
+#
+# The first attempt used streamlit-webrtc, which streams microphone audio to
+# the server and therefore needs a TURN relay on Streamlit Cloud — and every
+# TURN provider wants a payment card. Detecting the end of a turn in the
+# browser instead (live_mic/) removes the streaming, and with it aiortc,
+# PyAV and numpy: the three heaviest things that would have been here.
