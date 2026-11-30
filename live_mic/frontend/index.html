@@ -111,7 +111,7 @@ async function start() {
 
   det = new TurnDetector(cfg);
   running = true;
-  armed = true;
+  reArm();                 // one definition of "the mic is listening"
   idleMs = 0;
   btn.textContent = "End call";
   btn.className = "stop";
@@ -216,6 +216,50 @@ function tick(now) {
   raf = requestAnimationFrame(tick);
 }
 
+/* ── playing the coach's reply ──
+ * Played here, not by st.audio in the parent page. Autoplay needs user
+ * activation and browsers grant it per document: the only thing the user
+ * clicks in live mode is "Start call", in THIS iframe, so the parent page
+ * may have no activation at all and its player would be silently refused.
+ *
+ * Playing it here also gives a real `ended` event, so the mic re-opens when
+ * the reply actually finishes rather than after a guess from its length.
+ */
+var player = null;
+
+function reArm() {
+  mutedUntil = 0;
+  armed = true;
+  if (det) det.reset(false);
+}
+
+function playReply(b64, fallbackMs) {
+  if (player) { try { player.pause(); } catch (e) {} player = null; }
+
+  if (!b64) { reArm(); return; }          // nothing to play: listen again now
+
+  // The fallback matters: if playback is refused or never reports ending,
+  // the mic must still re-open or the call goes deaf for good.
+  mutedUntil = performance.now() + Math.max(1500, fallbackMs);
+
+  player = new Audio("data:audio/mp3;base64," + b64);
+  player.onended = reArm;
+  player.onerror = function () {
+    fail("Could not play the reply here — the text is still on the page.");
+    reArm();
+  };
+  var p = player.play();
+  if (p && p.catch) {
+    p.catch(function () {
+      // Autoplay refused even in the iframe. Say so rather than leaving the
+      // user wondering why the coach is silent.
+      fail("Your browser blocked audio playback. Tap the page once, then " +
+           "speak again — or use Push to talk.");
+      reArm();
+    });
+  }
+}
+
 btn.onclick = function () { running ? stop() : start(); };
 
 /* ── renders from Python ── */
@@ -239,14 +283,13 @@ window.addEventListener("message", function (ev) {
   }
 
   // Python bumps turn_token once it has finished answering. That is the
-  // signal to listen again — it keeps one turn in flight at a time, so a
-  // sentence spoken while the coach is thinking cannot be lost halfway.
+  // signal to play the reply and then listen again — it keeps one turn in
+  // flight at a time, so a sentence spoken while the coach is thinking
+  // cannot be lost halfway.
   if (typeof args.turn_token === "number" && args.turn_token !== seenTurnToken) {
     seenTurnToken = args.turn_token;
-    var muteFor = (args.mute_seconds || 0) * 1000;
-    mutedUntil = performance.now() + muteFor;
-    armed = true;
     if (det) det.reset(false);
+    playReply(args.reply_audio, (args.mute_seconds || 0) * 1000);
   }
   setHeight();
 });

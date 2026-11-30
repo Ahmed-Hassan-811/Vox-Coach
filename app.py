@@ -925,13 +925,17 @@ if section == "Call":
                      "Use Push to talk until it is pushed.")
 
         if live_mic is not None:
-            # Mute for the length of the reply that was just produced, so the
-            # open mic does not pick up the coach's own voice.
-            mute_for = 0.0
+            # Hand the reply to the component to play. It re-opens the mic on
+            # the audio's real `ended` event, so the estimate below is only a
+            # safety net for a clip that never fires one.
+            reply_b64, mute_for = "", 0.0
+            if st.session_state.reply_audio:
+                reply_b64 = base64.b64encode(st.session_state.reply_audio).decode("ascii")
             if st.session_state.msgs and st.session_state.msgs[-1]["role"] == "assistant":
                 mute_for = estimate_speech_seconds(st.session_state.msgs[-1]["content"])
 
             turn = live_mic(turn_token=st.session_state.turn_token,
+                            reply_audio=reply_b64,
                             mute_seconds=mute_for)
 
             # Streamlit replays the last component value on every rerun, so a
@@ -981,16 +985,28 @@ if section == "Call":
         st.rerun()
 
     # One audio element, always the latest reply. Rendering a player per turn
-    # would give several autoplay elements on the page at once, which collide —
-    # and that is exactly why these are skipped in live mode: the fragment
-    # already renders both, and a second autoplaying player would fight it.
-    if not live_on:
-        if st.session_state.reply_audio:
-            st.audio(st.session_state.reply_audio, format="audio/mp3", autoplay=True)
+    # would give several autoplay elements on the page at once, which collide.
+    #
+    # In LIVE mode the component plays the reply instead, for two reasons:
+    #
+    #   1. Autoplay needs user activation, and the browser grants that per
+    #      document. In live mode the only thing the user clicks is "Start
+    #      call" — inside the component's iframe. That does not activate the
+    #      parent page, so an st.audio(autoplay=True) out here can be blocked
+    #      outright. Playing it where the click happened always works.
+    #   2. The component knows exactly when playback finishes, so it can
+    #      re-open the mic on the real end of the audio rather than on a
+    #      guess from the character count.
+    if st.session_state.reply_audio and not live_on:
+        st.audio(st.session_state.reply_audio, format="audio/mp3", autoplay=True)
 
-        for m in st.session_state.msgs:
-            with st.chat_message("user" if m["role"] == "user" else "assistant"):
-                st.write(m["content"])
+    # The transcript renders in BOTH modes. It used to be drawn inside the
+    # live fragment; when that was replaced by the component this flag was
+    # left suppressing it, so live mode showed no conversation at all and the
+    # messages only turned up in History after the call ended.
+    for m in st.session_state.msgs:
+        with st.chat_message("user" if m["role"] == "user" else "assistant"):
+            st.write(m["content"])
 
     c1, c2 = st.columns(2)
     if c1.button("End & Save conversation", type="primary",

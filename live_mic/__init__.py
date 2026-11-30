@@ -44,7 +44,8 @@ DEFAULTS = {
 }
 
 
-def live_mic(turn_token=0, mute_seconds=0.0, key="voxcoach_live_mic", **overrides):
+def live_mic(turn_token=0, mute_seconds=0.0, reply_audio="",
+             key="voxcoach_live_mic", **overrides):
     """Render the live microphone.
 
     Returns None, or a dict for one completed turn:
@@ -57,11 +58,24 @@ def live_mic(turn_token=0, mute_seconds=0.0, key="voxcoach_live_mic", **override
 
     `turn_token` must be incremented once the caller has finished answering a
     turn. The component listens again only when it sees a new token, so one
-    turn is in flight at a time. `mute_seconds` holds the microphone closed
-    for that long first, covering the spoken reply — without it the app hears
-    its own voice and answers itself in a loop.
+    turn is in flight at a time.
+
+    `reply_audio` is the coach's reply as base64, played INSIDE the component
+    rather than by st.audio. Two reasons it belongs here:
+
+      * Autoplay requires user activation, which browsers grant per document.
+        In live mode the only click is "Start call", inside this iframe — it
+        does not activate the parent page, so an autoplaying player out there
+        can be refused outright and the user hears nothing at all.
+      * The component gets the audio's real `ended` event, so it re-opens the
+        mic exactly when the reply finishes instead of guessing.
+
+    `mute_seconds` is the fallback for that second point: if playback never
+    starts or never reports ending, the mic re-opens after this long anyway,
+    so a failed clip cannot leave the call deaf.
     """
     args = dict(DEFAULTS)
     args.update(overrides)
     return _component(turn_token=turn_token, mute_seconds=mute_seconds,
+                      reply_audio=reply_audio or "",
                       key=key, default=None, **args)

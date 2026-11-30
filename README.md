@@ -61,14 +61,23 @@ as a cough, and 25 s is a hard cut so a monologue still gets answered. All six t
 live in `DEFAULTS` in Python and are passed to the browser on every render, so they are
 tuned in one place rather than in two languages.
 
+**Where the reply is played.** Not by `st.audio` in the page — by the component itself.
+Autoplay requires user activation and browsers grant it per document; in live mode the
+only click is **Start call**, inside the component's iframe, which does not activate the
+parent page. A player out there can be refused with no sound and no error. Playing it
+where the click happened always works, and it also gives a real `ended` event, so the
+mic re-opens when the reply actually finishes rather than after a guess from its length.
+The character-count estimate survives only as a fallback, in case a clip never reports
+ending.
+
 **Three guards, each for a bug that would otherwise be invisible:**
 
 1. *Replayed values.* Streamlit hands back the last component value on every rerun, so
    each utterance carries a unique `id` and is skipped if already seen. Without it one
    sentence is transcribed and answered repeatedly — billed each time.
-2. *Hearing itself.* The mic is open while the reply plays, so after each turn it is
-   muted for an estimate of the audio's length and incoming audio is dropped rather than
-   buffered. Otherwise the app transcribes its own voice and answers itself forever.
+2. *Hearing itself.* The mic is muted while the reply plays and incoming audio is
+   dropped rather than buffered. Otherwise the app transcribes its own voice and answers
+   itself forever.
 3. *Overlapping turns.* The browser disarms after sending and listens again only when
    Python increments `turn_token`, which it does after the reply exists. One turn is in
    flight at a time.
